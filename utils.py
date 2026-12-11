@@ -1,3 +1,4 @@
+import os
 import torch
 import torch.nn as nn
 import numpy as np
@@ -121,8 +122,15 @@ class ForwardPath:
 
 
 class BackwardPath:
+    """Paths from data (t=1) back to the latent space (t=0).
+
+    mode="ode":             integrate a learned ODE drift f_net(x,t) backwards (ODE / flow models).
+    mode="variational ode": integrate the variational ODE drift
+                            g = d_alpha/dt + d_beta/dt (x - alpha)/beta for a given y.
+    mode="backward sde":    simulate the reverse-time variational SDE with diffusion sigma_net.
+    """
     def __init__(self, mode="ode", f_net=None, alpha_net=None, beta_net=None, sigma_net=None, likelihood_func=None):
-        assert mode in ["f_net", "ode", "backward sde"], "Invalid mode selected."
+        assert mode in ["ode", "variational ode", "backward sde"], "Invalid mode selected."
         self.mode = mode
         self.f_net = f_net
         self.alpha_net = alpha_net
@@ -145,13 +153,18 @@ class BackwardPath:
             if self.mode == "ode":
                 drift = self.f_net(x_t, t)
             else:
-                t.requires_grad = True
+                t = t.clone().requires_grad_(True)
+                x_in = x_t.detach().requires_grad_(True)
                 q_xt_given_y = Variational(self.alpha_net, self.beta_net, y, t)
-                drift, _ = q_xt_given_y.drift(x_t, mode=self.mode, sigma_net=self.sigma_net)
-            x_t = x_t + drift * dt
+                if self.mode == "variational ode":
+                    drift = q_xt_given_y.drift(x_in, mode="ode")
+                else:
+                    drift, _ = q_xt_given_y.drift(x_in, mode=self.mode, sigma_net=self.sigma_net)
+                drift = drift.detach()
+            x_t = x_t.detach() + drift * dt
             if self.mode == "backward sde":
                 dW = torch.randn_like(x_t) * torch.sqrt(-dt)
-                x_t = x_t + self.sigma_net(x_t, t) * dW
+                x_t = x_t + self.sigma_net(x_t, t).detach() * dW
             paths.append(x_t)
         return torch.stack(paths[::-1])
 
@@ -252,3 +265,177 @@ def visualize_paths_and_marginals(data, t_grid, backward_path, forward_path):
     ax.set_title('Prior Densities, Training Data, and Generated Paths')
     ax.legend()
     plt.show()
+
+
+# ---------------------------------------------------------------------------
+# Exact ODE log-likelihood (instantaneous change of variables)
+# ---------------------------------------------------------------------------
+
+def simulate_ode(ode_func, x_start, t, method="euler", reverse=False, create_graph=True):
+    """Integrate the coupled (state, log-density) ODE on the grid t.
+
+    When reverse=True the integration runs from t[-1] to t[0]. Each step goes from
+    t_i to t_i + dt, so the drift is evaluated at the current time t_i: t[:-1] going
+    forward and t[1:] going backward.
+    """
+    x = x_start
+    state = torch.cat([x, torch.zeros(x.size(0), 1)], dim=1)
+    dt = t[1] - t[0]
+    dt = -dt if reverse else dt
+
+    def derivatives(state, t_i):
+        x = state[:, :-1]
+        if not x.requires_grad:
+            x = x.requires_grad_()
+        t_i = t_i.expand(x.size(0), 1)
+        drift = ode_func(x, t_i)
+        div = torch.autograd.grad(drift, x, grad_outputs=torch.ones_like(drift), create_graph=create_graph)[0]
+        if not create_graph:
+            drift, div = drift.detach(), div.detach()
+        return torch.cat([drift, -div], dim=1)
+
+    def step(state, t_i):
+        if method == "euler":
+            return state + derivatives(state, t_i) * dt
+        elif method == "rk2":
+            k1 = derivatives(state, t_i)
+            return state + dt * derivatives(state + 0.5 * dt * k1, t_i + 0.5 * dt)
+        elif method == "rk4":
+            k1 = derivatives(state, t_i)
+            k2 = derivatives(state + 0.5 * dt * k1, t_i + 0.5 * dt)
+            k3 = derivatives(state + 0.5 * dt * k2, t_i + 0.5 * dt)
+            k4 = derivatives(state + dt * k3, t_i + dt)
+            return state + (dt / 6.0) * (k1 + 2 * k2 + 2 * k3 + k4)
+        raise ValueError(f"Unknown method: {method}")
+
+    time_points = list(reversed(t[1:])) if reverse else list(t[:-1])
+    for t_i in time_points:
+        state = step(state, t_i)
+
+    log_det = state[:, -1]
+    if reverse:
+        log_det = -log_det
+    return state[:, :-1], log_det
+
+
+def compute_log_likelihood_ode(ode_func, prior, y, t, method="rk2", create_graph=True):
+    """Exact log p(y) for the ODE model dx = f(x,t) dt with x_0 ~ prior, averaged over y."""
+    x0, log_det = simulate_ode(ode_func, y, t, method=method, reverse=True, create_graph=create_graph)
+    return (prior.log_prob(x0).squeeze(-1) + log_det).mean()
+
+
+# ---------------------------------------------------------------------------
+# SNR importance sampling of t
+# ---------------------------------------------------------------------------
+
+class SNRTimeSampler:
+    """Importance sampler for t in the diffusion (path) term of the ELBO.
+
+    The diffusion term can be written as 1/2 int E||y - yhat||^2 dSNR, and for a
+    reasonable model E||y - yhat||^2 ~ s2/(1 + s2*SNR), where s2 is the data
+    variance. We therefore draw SNR from p(SNR) ∝ s2/(1 + s2*SNR), i.e. log(1 + s2*SNR)
+    uniform, map it to t, and mix with a uniform distribution on [0,1] (fraction rho)
+    so that the importance weights stay bounded for models whose integrand does not
+    follow this form. Subclasses define the schedule SNR(t), its inverse and dSNR/dt.
+
+    sample(n) returns t (n,1) and the proposal density q(t) (n,1). An unbiased estimate
+    of int_0^1 h(t) dt is h(t)/q(t). The schedule parameters are detached, so the
+    proposal does not depend on model parameters.
+    """
+    def __init__(self, s2=1.0, rho=0.1):
+        self.s2 = float(s2)
+        self.rho = float(rho)
+
+    # --- schedule interface -------------------------------------------------
+    def snr(self, t): raise NotImplementedError
+    def t_of_snr(self, snr): raise NotImplementedError
+    def dsnr_dt(self, t): raise NotImplementedError
+    def snr_range(self): raise NotImplementedError
+
+    # --- proposal ---------------------------------------------------------------
+    def _L(self, snr):
+        return torch.log1p(self.s2 * snr)
+
+    def density(self, t):
+        snr_min, snr_max = self.snr_range()
+        L0, L1 = self._L(snr_min), self._L(snr_max)
+        p_snr = self.s2 / ((1 + self.s2 * self.snr(t)) * (L1 - L0))
+        q_snr = p_snr * self.dsnr_dt(t)
+        return self.rho + (1 - self.rho) * q_snr
+
+    def sample(self, n):
+        snr_min, snr_max = self.snr_range()
+        L0, L1 = self._L(snr_min), self._L(snr_max)
+        u = torch.rand(n, 1)
+        snr = torch.expm1(L0 + u * (L1 - L0)) / self.s2
+        t_snr = self.t_of_snr(snr).clamp(0.0, 1.0)
+        t_uni = torch.rand(n, 1)
+        t = torch.where(torch.rand(n, 1) < self.rho, t_uni, t_snr)
+        return t, self.density(t)
+
+
+class UniformTimeSampler:
+    """Plain uniform t, density 1."""
+    def sample(self, n):
+        return torch.rand(n, 1), torch.ones(n, 1)
+
+
+class InterpolantTimeSampler(SNRTimeSampler):
+    """SNR(t) = t^2 / beta_t^2 with beta_t = (1-t) + t*delta (beta_0 = 1).
+
+    Used for flow matching (beta_1 = delta), and as a proposal for the general SDE,
+    where beta(y,1) = delta and beta(y,0) is of order one.
+    """
+    def __init__(self, delta, s2=1.0, rho=0.1):
+        super().__init__(s2=s2, rho=rho)
+        self.delta = float(delta)
+
+    def beta_t(self, t):
+        return (1 - t) + t * self.delta
+
+    def snr(self, t):
+        return t ** 2 / self.beta_t(t) ** 2
+
+    def t_of_snr(self, snr):
+        r = torch.sqrt(snr)
+        return r / (1 + (1 - self.delta) * r)
+
+    def dsnr_dt(self, t):
+        return 2 * t / self.beta_t(t) ** 3
+
+    def snr_range(self):
+        return torch.tensor(0.0), torch.tensor(1.0 / self.delta ** 2)
+
+
+class LinearLogSNRTimeSampler(SNRTimeSampler):
+    """log SNR(t) linear between log_snr_0 and log_snr_1 (VDM schedule)."""
+    def __init__(self, log_snr_0, log_snr_1, s2=1.0, rho=0.1):
+        super().__init__(s2=s2, rho=rho)
+        self.l0 = torch.as_tensor(log_snr_0).detach().float()
+        self.l1 = torch.as_tensor(log_snr_1).detach().float()
+
+    def snr(self, t):
+        return torch.exp((1 - t) * self.l0 + t * self.l1)
+
+    def t_of_snr(self, snr):
+        return (torch.log(snr) - self.l0) / (self.l1 - self.l0)
+
+    def dsnr_dt(self, t):
+        return (self.l1 - self.l0) * self.snr(t)
+
+    def snr_range(self):
+        return torch.exp(self.l0), torch.exp(self.l1)
+
+
+# ---------------------------------------------------------------------------
+# Training history
+# ---------------------------------------------------------------------------
+
+def save_history(history, path):
+    """Save a list of dicts (one per logged epoch) as CSV."""
+    import csv
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "w", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=list(history[0].keys()))
+        writer.writeheader()
+        writer.writerows(history)
