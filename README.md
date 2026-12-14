@@ -11,6 +11,7 @@ Each notebook is self-contained and targets a 1-D toy problem so the full traini
 | [`02_sde.ipynb`](notebooks/02_sde.ipynb) | SDE generative model | Variational ELBO; drift, diffusion and variational networks trained jointly |
 | [`03_flow_matching.ipynb`](notebooks/03_flow_matching.ipynb) | Flow matching | Stochastic interpolant; standard vs ELBO flow matching; finite noise-free ELBO |
 | [`04_vdm.ipynb`](notebooks/04_vdm.ipynb) | Variational Diffusion Model | SDE specialised to a VP schedule; signal prediction network; learnable SNR endpoints |
+| [`05_mixture_prior.ipynb`](notebooks/05_mixture_prior.ipynb) | Mixture prior | Non-Gaussian (Gaussian-mixture) latent prior: flow matching with exact ODE likelihood, and the ELBO with a mixture variational path |
 
 The four notebooks form a progression:
 - The **ODE** notebook shows exact maximum-likelihood training of a continuous normalizing flow.
